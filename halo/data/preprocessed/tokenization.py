@@ -2,6 +2,9 @@
 
 import functools
 import logging
+import multiprocessing as mp
+import os
+import tempfile
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +14,7 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.ipc as pa_ipc
 import torch
 from datasets import Dataset, Features
 from jinja2 import TemplateError
@@ -74,7 +78,11 @@ _VLM_ROW_DATA_ERRORS = (
 _LABEL_PROBE_ROWS = 64
 # Documents per Rust ``encode_batch_fast`` call on the in-process raw-text fast path.
 _FAST_TEXT_CHUNK_ROWS = 1024
+_FORK_TEXT_MIN_ROWS = 4096
+_IPC_SHM_MIN_FREE_BYTES = 2 << 30
 _INT32_MAX = (1 << 31) - 1
+# Read-only fork payload populated around ``mp.get_context("fork").Pool`` and cleared in ``finally``.
+_fork_tokenize_state: dict[str, Any] | None = None
 
 
 def _completion_only_labels(
@@ -242,8 +250,8 @@ def _can_fast_text_tokenize(tokenizer: PreTrainedTokenizer, config: Preprocessin
     return not (getattr(tokenizer, "split_special_tokens", False) or getattr(backend, "encode_special_tokens", False))
 
 
-def _extract_valid_texts(dataset: Dataset, text_field: str) -> list[str]:
-    """Non-null, non-empty string entries of ``text_field`` in row order, respecting any dataset index mapping."""
+def _extract_valid_text_column(dataset: Dataset, text_field: str) -> pa.ChunkedArray | pa.Array | list[str]:
+    """Non-null, non-empty string entries of ``text_field`` in row order without single-threaded Python boxing."""
     if text_field not in dataset.column_names or len(dataset) == 0:
         return []
     column = (
@@ -255,8 +263,29 @@ def _extract_valid_texts(dataset: Dataset, text_field: str) -> list[str]:
         valid = pc.and_kleene(pc.is_valid(column), pc.greater(pc.binary_length(column), 0))
         if pc.all(valid).as_py() is not True:
             column = pc.filter(column, valid)
-        return column.to_pylist()
+        return column
     return [value for value in column.to_pylist() if isinstance(value, str) and value]
+
+
+def _can_fork_text_workers(workers: int, num_rows: int) -> bool:
+    """Whether POSIX ``fork`` workers can tokenize in parallel across independent Python GILs."""
+    if os.name != "posix" or workers <= 1 or num_rows < _FORK_TEXT_MIN_ROWS:
+        return False
+    if mp.current_process().daemon:
+        return False
+    return not torch.cuda.is_initialized()
+
+
+def _pick_ipc_root() -> str | None:
+    """Prefer ``/dev/shm`` when it has at least ``_IPC_SHM_MIN_FREE_BYTES`` free, else the system temp directory."""
+    if os.path.isdir("/dev/shm"):
+        try:
+            stat = os.statvfs("/dev/shm")
+            if stat.f_bavail * stat.f_frsize >= _IPC_SHM_MIN_FREE_BYTES:
+                return "/dev/shm"
+        except OSError:
+            pass
+    return None
 
 
 def _encode_text_chunk(
@@ -290,13 +319,42 @@ def _encode_text_chunk(
     return ids_array, mask_array
 
 
+def _fork_encode_text_slice(job: tuple[int, int, str]) -> tuple[int, str]:
+    """Fork worker: slice CoW text source, encode in Rust, box Arrow arrays under its own GIL, write IPC file."""
+    start, length, out_path = job
+    state = _fork_tokenize_state
+    if state is None:
+        raise RuntimeError("_fork_tokenize_state was not populated before fork")
+    source = state["source"]
+    chunk = source[start : start + length] if isinstance(source, list) else source.slice(start, length).to_pylist()
+    ids_arr, mask_arr = _encode_text_chunk(
+        chunk,
+        backend=state["backend"],
+        truncate=state["truncate"],
+        cap=state["cap"],
+        add_eos=state["add_eos"],
+        eos_id=state["eos_id"],
+        list_type=state["list_type"],
+        include_mask=state["include_mask"],
+    )
+    if len(ids_arr) == 0:
+        return 0, ""
+    cols: dict[str, pa.Array] = {"input_ids": ids_arr}
+    if mask_arr is not None:
+        cols["attention_mask"] = mask_arr
+    table = pa.table(cols)
+    with pa.OSFile(out_path, "wb") as sink, pa_ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+    return len(ids_arr), out_path
+
+
 def _tokenize_text_fast(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
     config: PreprocessingConfig,
     split_name: str,
 ) -> Dataset:
-    """In-process multi-threaded Rust batch text tokenization returning an in-memory Dataset."""
+    """In-process or forked multi-worker Rust batch text tokenization returning an in-memory Dataset."""
     original_len = len(dataset)
     eos_id = tokenizer.eos_token_id
     add_eos = config.append_eos and eos_id is not None
@@ -310,48 +368,98 @@ def _tokenize_text_fast(
     backend = tokenizer.backend_tokenizer
 
     def run() -> Dataset:
+        global _fork_tokenize_state
         if original_len == 0:
             empty_cols: dict[str, pa.Array] = {"input_ids": pa.array([], type=list_type)}
             if include_mask:
                 empty_cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
             return Dataset(pa.table(empty_cols), fingerprint=uuid.uuid4().hex[:16])
 
-        texts = _extract_valid_texts(dataset, config.text_field)
+        source = _extract_valid_text_column(dataset, config.text_field)
+        valid_len = len(source)
         saved_padding = backend.padding
         saved_truncation = backend.truncation
         backend.no_padding()
-        backend.no_truncation()
+        if truncate and cap > 0:
+            backend.enable_truncation(max_length=cap, strategy="longest_first", direction="right")
+        else:
+            backend.no_truncation()
+        id_chunks: list[pa.Array] = []
+        mask_chunks: list[pa.Array] = []
         try:
             with env_pinned("TOKENIZERS_PARALLELISM", "false"):
-                chunks = [
-                    texts[start : start + _FAST_TEXT_CHUNK_ROWS]
-                    for start in range(0, len(texts), _FAST_TEXT_CHUNK_ROWS)
-                ]
-                encode = functools.partial(
-                    _encode_text_chunk,
-                    backend=backend,
-                    truncate=truncate,
-                    cap=cap,
-                    add_eos=add_eos,
-                    eos_id=eos_id,
-                    list_type=list_type,
-                    include_mask=include_mask,
-                )
-                if not chunks:
-                    results: list[tuple[pa.Array, pa.Array | None]] = []
-                elif num_proc == 1 or len(chunks) == 1:
-                    results = [encode(chunk) for chunk in chunks]
+                if valid_len == 0:
+                    pass
+                elif _can_fork_text_workers(num_proc, valid_len):
+                    workers = min(num_proc, max(1, valid_len // _FAST_TEXT_CHUNK_ROWS))
+                    num_chunks = min(valid_len, max(workers * 4, (valid_len + _FAST_TEXT_CHUNK_ROWS - 1) // _FAST_TEXT_CHUNK_ROWS))
+                    chunk_rows = (valid_len + num_chunks - 1) // num_chunks
+                    _fork_tokenize_state = {
+                        "source": source,
+                        "backend": backend,
+                        "truncate": truncate,
+                        "cap": cap,
+                        "add_eos": add_eos,
+                        "eos_id": eos_id,
+                        "list_type": list_type,
+                        "include_mask": include_mask,
+                    }
+                    try:
+                        with tempfile.TemporaryDirectory(prefix="halo-tok-ipc-", dir=_pick_ipc_root()) as ipc_dir:
+                            jobs = [
+                                (start, min(chunk_rows, valid_len - start), os.path.join(ipc_dir, f"c{idx:05d}.arrow"))
+                                for idx, start in enumerate(range(0, valid_len, chunk_rows))
+                            ]
+                            ctx = mp.get_context("fork")
+                            with ctx.Pool(processes=workers) as pool:
+                                written = pool.map(_fork_encode_text_slice, jobs, chunksize=1)
+                            for count, path in written:
+                                if not count:
+                                    continue
+                                with pa.OSFile(path, "rb") as src:
+                                    tbl = pa_ipc.open_file(src).read_all()
+                                id_chunks.extend(tbl.column("input_ids").chunks)
+                                if include_mask:
+                                    mask_chunks.extend(tbl.column("attention_mask").chunks)
+                    finally:
+                        _fork_tokenize_state = None
                 else:
-                    workers = min(num_proc, len(chunks))
-                    with ThreadPoolExecutor(max_workers=workers) as pool:
-                        results = list(pool.map(encode, chunks))
+                    texts = source if isinstance(source, list) else source.to_pylist()
+                    chunks = [
+                        texts[start : start + _FAST_TEXT_CHUNK_ROWS]
+                        for start in range(0, len(texts), _FAST_TEXT_CHUNK_ROWS)
+                    ]
+                    encode = functools.partial(
+                        _encode_text_chunk,
+                        backend=backend,
+                        truncate=truncate,
+                        cap=cap,
+                        add_eos=add_eos,
+                        eos_id=eos_id,
+                        list_type=list_type,
+                        include_mask=include_mask,
+                    )
+                    if num_proc == 1 or len(chunks) == 1:
+                        results = [encode(chunk) for chunk in chunks]
+                    else:
+                        workers = min(num_proc, len(chunks))
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            results = list(pool.map(encode, chunks))
+                    for ids_arr, mask_arr in results:
+                        if len(ids_arr):
+                            id_chunks.append(ids_arr)
+                            if include_mask and mask_arr is not None:
+                                mask_chunks.append(mask_arr)
         finally:
             if saved_padding is not None:
                 backend.enable_padding(**saved_padding)
+            else:
+                backend.no_padding()
             if saved_truncation is not None:
                 backend.enable_truncation(**saved_truncation)
+            else:
+                backend.no_truncation()
 
-        id_chunks = [ids_arr for ids_arr, _ in results if len(ids_arr)]
         kept_len = sum(len(chunk) for chunk in id_chunks)
         if kept_len == 0:
             raise ValueError(
@@ -368,7 +476,6 @@ def _tokenize_text_fast(
         )
         columns: dict[str, pa.ChunkedArray] = {"input_ids": pa.chunked_array(id_chunks, type=list_type)}
         if include_mask:
-            mask_chunks = [mask_arr for ids_arr, mask_arr in results if len(ids_arr) and mask_arr is not None]
             columns["attention_mask"] = pa.chunked_array(mask_chunks, type=pa.list_(pa.int8()))
         return Dataset(pa.table(columns), fingerprint=uuid.uuid4().hex[:16])
 

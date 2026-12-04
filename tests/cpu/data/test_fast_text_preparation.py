@@ -200,5 +200,40 @@ def test_fast_local_parquet_matches_hf_loader_and_updates_fingerprint(tmp_path):
         load_dataset_from_source(str(tmp_path / "missing.parquet"))
 
 
+def test_fork_fast_text_tokenize_and_bfd_pack_match_baseline(tmp_path, monkeypatch):
+    """Forked multi-worker text tokenization and BFD packing match single-process baseline bit-for-bit."""
+    tokenizer = word_level_tokenizer(_WORDS)
+    rng = np.random.default_rng(123)
+    texts = [
+        "" if i % 199 == 0 else " ".join(_WORDS[int(w)] for w in rng.integers(0, len(_WORDS), size=int(rng.integers(1, 20))))
+        for i in range(4_500)
+    ]
+    dataset = Dataset.from_dict({"text": texts})
+    config = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=32,
+        append_eos=True,
+        pack_sequences=True,
+        num_proc=4,
+    )
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZE", "0")
+    with scratch_dataset_maps(str(tmp_path / "base-tok")):
+        base_tok = tokenize_dataset(dataset, tokenizer, config, "train")
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZE", "1")
+    with scratch_dataset_maps(str(tmp_path / "fork-tok")):
+        fork_tok = tokenize_dataset(dataset, tokenizer, config, "train")
+    assert fork_tok["input_ids"] == base_tok["input_ids"]
+
+    rows = _random_id_rows(seed=99, count=8_500, seq_length=32)
+    pack_ds = Dataset.from_dict({"input_ids": rows}, features=Features({"input_ids": Sequence(Value("int32"))}))
+    ref_pack = pack_dataset(pack_ds, 32, "bfd", map_kwargs={"keep_in_memory": True})
+    with scratch_dataset_maps(str(tmp_path / "fork-pack")):
+        fork_pack = coordinated_pack(pack_ds, 32, "bfd", split="train", num_proc=4)
+    assert fork_pack["input_ids"] == ref_pack["input_ids"]
+    assert fork_pack["seq_lengths"] == ref_pack["seq_lengths"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

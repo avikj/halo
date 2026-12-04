@@ -5,8 +5,11 @@ import contextlib
 import functools
 import inspect
 import logging
+import multiprocessing as mp
 import os
 import shutil
+import sys
+import tempfile
 import types
 import uuid
 from collections import defaultdict, deque
@@ -18,6 +21,7 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.ipc as pa_ipc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
@@ -52,7 +56,11 @@ _scratch_cache_dir: str | None = None
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+_FORK_PACK_MIN_BATCHES = 8
+_IPC_SHM_MIN_FREE_BYTES = 2 << 30
 _INT32_MAX = (1 << 31) - 1
+# Read-only fork payload populated around ``mp.get_context("fork").Pool`` and cleared in ``finally``.
+_fork_pack_state: tuple[pa.Table, int] | None = None
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -630,6 +638,42 @@ def _pack_bfd_table_fast(examples: pa.Table, seq_length: int) -> pa.Table:
     return pa.table({"input_ids": packed_ids, "seq_lengths": packed_seq_lengths})
 
 
+def _can_fork_pack_workers(workers: int, num_batches: int) -> bool:
+    """Whether POSIX ``fork`` workers can run pure-Python BFD packing across independent GILs."""
+    if os.name != "posix" or workers <= 1 or num_batches < _FORK_PACK_MIN_BATCHES:
+        return False
+    if mp.current_process().daemon:
+        return False
+    torch_mod = sys.modules.get("torch")
+    return not (torch_mod is not None and torch_mod.cuda.is_initialized())
+
+
+def _pick_pack_ipc_root() -> str | None:
+    """Prefer ``/dev/shm`` when it has enough free space, else the system temp directory."""
+    if os.path.isdir("/dev/shm"):
+        try:
+            stat = os.statvfs("/dev/shm")
+            if stat.f_bavail * stat.f_frsize >= _IPC_SHM_MIN_FREE_BYTES:
+                return "/dev/shm"
+        except OSError:
+            pass
+    return None
+
+
+def _fork_pack_bfd_slice(job: tuple[list[int], str]) -> str:
+    """Fork worker: pack a contiguous slice of batch starts under its own GIL and write an Arrow IPC file."""
+    starts, out_path = job
+    state = _fork_pack_state
+    if state is None:
+        raise RuntimeError("_fork_pack_state was not populated before fork")
+    base_table, seq_length = state
+    tables = [_pack_bfd_table_fast(base_table.slice(s, _PACK_BATCH_ROWS), seq_length) for s in starts]
+    combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+    with pa.OSFile(out_path, "wb") as sink, pa_ipc.new_file(sink, combined.schema) as writer:
+        writer.write_table(combined)
+    return out_path
+
+
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
     """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
@@ -662,26 +706,62 @@ def coordinated_pack(
     if not datasets.is_caching_enabled() and strategy == "bfd" and documents.column_names == ["input_ids"]:
 
         def pack_in_memory() -> Dataset:
+            global _fork_pack_state
             if not len(dataset):
                 raise ValueError(f"Cannot pack the {split} split: it has no rows.")
             starts = list(range(0, len(documents), _PACK_BATCH_ROWS))
             if documents._indices is None:
                 base_table = documents.data.table
-                batch_tables = [base_table.slice(s, _PACK_BATCH_ROWS) for s in starts]
+                first_batch = base_table.slice(0, _PACK_BATCH_ROWS)
+                if not _can_fast_bfd_pack(first_batch, seq_length):
+                    packer = _TRL_PACKERS[strategy]
+                    packed_tables = [packer(base_table.slice(s, _PACK_BATCH_ROWS), seq_length) for s in starts]
+                else:
+                    workers = max(1, min(num_proc, available_cpu_count(), len(starts)))
+                    if workers == 1:
+                        packed_tables = [
+                            _pack_bfd_table_fast(base_table.slice(s, _PACK_BATCH_ROWS), seq_length) for s in starts
+                        ]
+                    elif _can_fork_pack_workers(workers, len(starts)):
+                        num_slices = min(len(starts), workers * 2)
+                        step = (len(starts) + num_slices - 1) // num_slices
+                        _fork_pack_state = (base_table, seq_length)
+                        try:
+                            with tempfile.TemporaryDirectory(
+                                prefix="halo-pack-ipc-", dir=_pick_pack_ipc_root()
+                            ) as ipc_dir:
+                                jobs = [
+                                    (starts[i : i + step], os.path.join(ipc_dir, f"p{idx:05d}.arrow"))
+                                    for idx, i in enumerate(range(0, len(starts), step))
+                                ]
+                                ctx = mp.get_context("fork")
+                                with ctx.Pool(processes=workers) as pool:
+                                    paths = pool.map(_fork_pack_bfd_slice, jobs, chunksize=1)
+                                packed_tables = []
+                                for path in paths:
+                                    with pa.OSFile(path, "rb") as src:
+                                        packed_tables.append(pa_ipc.open_file(src).read_all())
+                        finally:
+                            _fork_pack_state = None
+                    else:
+                        batch_tables = [base_table.slice(s, _PACK_BATCH_ROWS) for s in starts]
+                        pack_one = functools.partial(_pack_bfd_table_fast, seq_length=seq_length)
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            packed_tables = list(pool.map(pack_one, batch_tables))
             else:
                 arrow_docs = documents.with_format("arrow")
                 batch_tables = [arrow_docs[s : s + _PACK_BATCH_ROWS] for s in starts]
-            if not _can_fast_bfd_pack(batch_tables[0], seq_length):
-                packer = _TRL_PACKERS[strategy]
-                packed_tables = [packer(batch, seq_length) for batch in batch_tables]
-            else:
-                workers = max(1, min(num_proc, available_cpu_count(), len(batch_tables)))
-                if workers == 1:
-                    packed_tables = [_pack_bfd_table_fast(batch, seq_length) for batch in batch_tables]
+                if not _can_fast_bfd_pack(batch_tables[0], seq_length):
+                    packer = _TRL_PACKERS[strategy]
+                    packed_tables = [packer(batch, seq_length) for batch in batch_tables]
                 else:
-                    pack_one = functools.partial(_pack_bfd_table_fast, seq_length=seq_length)
-                    with ThreadPoolExecutor(max_workers=workers) as pool:
-                        packed_tables = list(pool.map(pack_one, batch_tables))
+                    workers = max(1, min(num_proc, available_cpu_count(), len(batch_tables)))
+                    if workers == 1:
+                        packed_tables = [_pack_bfd_table_fast(batch, seq_length) for batch in batch_tables]
+                    else:
+                        pack_one = functools.partial(_pack_bfd_table_fast, seq_length=seq_length)
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            packed_tables = list(pool.map(pack_one, batch_tables))
             return Dataset(pa.concat_tables(packed_tables), fingerprint=uuid.uuid4().hex[:16])
 
         packed = run_load_rank_first(pack_in_memory, operation_name)
