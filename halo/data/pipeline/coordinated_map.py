@@ -9,7 +9,9 @@ import os
 import shutil
 import types
 import uuid
+from collections import defaultdict, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -50,6 +52,7 @@ _scratch_cache_dir: str | None = None
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+_INT32_MAX = (1 << 31) - 1
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -485,11 +488,160 @@ def coordinated_map_and_filter(
     return filtered
 
 
+class _SegmentTree:
+    """Max-segment tree over bin remaining capacities in ``[1, maxval]`` for O(log L) Best-Fit queries."""
+
+    def __init__(self, maxval: int) -> None:
+        self.maxval = maxval
+        self.tree_size = 1 << (maxval - 1).bit_length()
+        self.tree = [0] * (2 * self.tree_size)
+
+    def add(self, val: int) -> None:
+        i = self.tree_size + val - 1
+        tree = self.tree
+        tree[i] = val
+        while i > 1:
+            i >>= 1
+            left, right = tree[i << 1], tree[(i << 1) + 1]
+            tree[i] = left if left >= right else right
+
+    def remove(self, val: int) -> None:
+        i = self.tree_size + val - 1
+        tree = self.tree
+        tree[i] = 0
+        while i > 1:
+            i >>= 1
+            left, right = tree[i << 1], tree[(i << 1) + 1]
+            tree[i] = left if left >= right else right
+
+    def search(self, val: int) -> int:
+        i = 1
+        tree = self.tree
+        tree_size = self.tree_size
+        while i < tree_size:
+            left = i << 1
+            i = left if tree[left] >= val else left + 1
+        return tree[i]
+
+
+def _bfd_assign_bins(lengths: np.ndarray, seq_length: int) -> list[list[int]]:
+    """Exact TRL Best-Fit-Decreasing bin assignment (truncate overflow), returning original row indices per bin."""
+    eff = np.minimum(lengths, seq_length)
+    non_empty = np.flatnonzero(eff > 0)
+    if len(non_empty) == 0:
+        return []
+    nz_lengths = eff[non_empty].astype(np.int64, copy=False)
+    # Stable descending sort matches PyArrow's ``StructArray.sort("descending", by=0)`` tie-breaking.
+    order = np.argsort(-nz_lengths, kind="stable")
+    sorted_lengths = nz_lengths[order].tolist()
+    sorted_indices = non_empty[order].tolist()
+
+    tree = _SegmentTree(seq_length)
+    tree.add(seq_length)
+    space_to_bin: defaultdict[int, deque[list[int]]] = defaultdict(deque)
+    bins: list[list[int]] = []
+
+    for length, idx in zip(sorted_lengths, sorted_indices, strict=True):
+        space = tree.search(length)
+        if space < seq_length:
+            bucket = space_to_bin[space]
+            bin_items = bucket.popleft()
+            if not bucket:
+                tree.remove(space)
+        else:
+            bin_items = []
+            bins.append(bin_items)
+        bin_items.append(idx)
+        new_space = space - length
+        if new_space > 0:
+            dest = space_to_bin[new_space]
+            dest.append(bin_items)
+            if len(dest) == 1:
+                tree.add(new_space)
+
+    return bins
+
+
+def _can_fast_bfd_pack(table: pa.Table, seq_length: int) -> bool:
+    """Fast path covers single-column integer-list ``input_ids`` tables."""
+    if seq_length <= 0 or table.column_names != ["input_ids"]:
+        return False
+    kind = table.column("input_ids").type
+    return (pa.types.is_list(kind) or pa.types.is_large_list(kind)) and pa.types.is_integer(kind.value_type)
+
+
+def _pack_bfd_table_fast(examples: pa.Table, seq_length: int) -> pa.Table:
+    """Zero-copy flat-buffer BFD packer (truncate overflow) bit-identical to TRL's ``_pack_bfd``."""
+    col = examples.column("input_ids").combine_chunks()
+    flat_arr = col.flatten()
+    if col.null_count or flat_arr.null_count:
+        return _TRL_PACKERS["bfd"](examples, seq_length)
+    is_large = pa.types.is_large_list(col.type)
+    seq_len_dtype = np.int64 if is_large else np.int32
+    seq_len_type = pa.int64() if is_large else pa.int32()
+    raw_offsets = col.offsets.to_numpy(zero_copy_only=False)
+    offsets = raw_offsets - raw_offsets[0]
+    lengths = np.diff(offsets)
+    bins = _bfd_assign_bins(lengths, seq_length)
+    if not bins:
+        return pa.table(
+            {
+                "input_ids": pa.array([], type=col.type),
+                "seq_lengths": pa.array([], type=pa.list_(seq_len_type)),
+            }
+        )
+
+    flat_values = flat_arr.to_numpy(zero_copy_only=False)
+    eff_lengths = np.minimum(lengths, seq_length)
+    total_tokens = int(eff_lengths.sum())
+    total_segments = sum(len(b) for b in bins)
+    num_bins = len(bins)
+
+    out_values = np.empty(total_tokens, dtype=flat_values.dtype)
+    offset_dtype = np.int64 if is_large or total_tokens > _INT32_MAX else np.int32
+    out_offsets = np.empty(num_bins + 1, dtype=offset_dtype)
+    seq_len_values = np.empty(total_segments, dtype=seq_len_dtype)
+    seq_len_offsets = np.empty(num_bins + 1, dtype=np.int32)
+
+    out_offsets[0] = 0
+    seq_len_offsets[0] = 0
+    tok_pos = 0
+    seg_pos = 0
+    offsets_list = offsets.tolist()
+    eff_list = eff_lengths.tolist()
+    for b_idx, bin_items in enumerate(bins):
+        for orig_idx in bin_items:
+            src_start = offsets_list[orig_idx]
+            doc_len = eff_list[orig_idx]
+            out_values[tok_pos : tok_pos + doc_len] = flat_values[src_start : src_start + doc_len]
+            tok_pos += doc_len
+            seq_len_values[seg_pos] = doc_len
+            seg_pos += 1
+        out_offsets[b_idx + 1] = tok_pos
+        seq_len_offsets[b_idx + 1] = seg_pos
+
+    values_pa = pa.array(out_values, type=col.type.value_type)
+    packed_ids = (
+        pa.LargeListArray.from_arrays(out_offsets, values_pa)
+        if offset_dtype is np.int64
+        else pa.ListArray.from_arrays(out_offsets, values_pa)
+    )
+    packed_seq_lengths = pa.ListArray.from_arrays(seq_len_offsets, pa.array(seq_len_values, type=seq_len_type))
+    return pa.table({"input_ids": packed_ids, "seq_lengths": packed_seq_lengths})
+
+
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
     """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    tables = []
+    for start in starts:
+        batch = rows[start : start + _PACK_BATCH_ROWS]
+        if strategy == "bfd" and _can_fast_bfd_pack(batch, seq_length):
+            tables.append(_pack_bfd_table_fast(batch, seq_length))
+        else:
+            tables.append(packer(batch, seq_length))
+    return pa.concat_tables(tables)
 
 
 def coordinated_pack(
@@ -506,28 +658,65 @@ def coordinated_pack(
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
     documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
-    # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
-    cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
-    cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
 
-    def pack_rows(**operation_kwargs) -> Dataset:
-        if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
-            raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+    if not datasets.is_caching_enabled() and strategy == "bfd" and documents.column_names == ["input_ids"]:
+
+        def pack_in_memory() -> Dataset:
+            if not len(dataset):
+                raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+            starts = list(range(0, len(documents), _PACK_BATCH_ROWS))
+            if documents._indices is None:
+                base_table = documents.data.table
+                batch_tables = [base_table.slice(s, _PACK_BATCH_ROWS) for s in starts]
+            else:
+                arrow_docs = documents.with_format("arrow")
+                batch_tables = [arrow_docs[s : s + _PACK_BATCH_ROWS] for s in starts]
+            if not _can_fast_bfd_pack(batch_tables[0], seq_length):
+                packer = _TRL_PACKERS[strategy]
+                packed_tables = [packer(batch, seq_length) for batch in batch_tables]
+            else:
+                workers = max(1, min(num_proc, available_cpu_count(), len(batch_tables)))
+                if workers == 1:
+                    packed_tables = [_pack_bfd_table_fast(batch, seq_length) for batch in batch_tables]
+                else:
+                    pack_one = functools.partial(_pack_bfd_table_fast, seq_length=seq_length)
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        packed_tables = list(pool.map(pack_one, batch_tables))
+            return Dataset(pa.concat_tables(packed_tables), fingerprint=uuid.uuid4().hex[:16])
+
+        packed = run_load_rank_first(pack_in_memory, operation_name)
+    else:
+        # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
+        cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
+        cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+        # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
+        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+        num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
+        pack = functools.partial(
+            _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
         )
+        if _maps_in_workers(num_proc):
+            pack = _PickledOnceCallable(pack, None, cache_file_name)
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
+        def pack_rows(**operation_kwargs) -> Dataset:
+            if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
+                raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+            return batch_starts.with_format("arrow").map(
+                pack,
+                batched=True,
+                batch_size=1,
+                remove_columns=["batch_start"],
+                desc=operation_name,
+                **operation_kwargs,
+            )
+
+        packed = coordinated_dataset_operation(
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

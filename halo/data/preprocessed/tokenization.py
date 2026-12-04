@@ -2,9 +2,15 @@
 
 import functools
 import logging
+import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import datasets
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from datasets import Dataset, Features
 from jinja2 import TemplateError
@@ -21,7 +27,12 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    resolve_map_num_proc,
+    run_load_rank_first,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -34,6 +45,8 @@ from halo.data.vlm_render import (
     resolve_image_token_ids,
     run_vlm_processor,
 )
+from halo.env import env_flag, env_pinned
+from halo.hardware import available_cpu_count
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
@@ -59,6 +72,9 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+# Documents per Rust ``encode_batch_fast`` call on the in-process raw-text fast path.
+_FAST_TEXT_CHUNK_ROWS = 1024
+_INT32_MAX = (1 << 31) - 1
 
 
 def _completion_only_labels(
@@ -214,6 +230,151 @@ def _bake_labels(
     )
 
 
+def _can_fast_text_tokenize(tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> bool:
+    """Whether raw-text tokenization can run through the in-process Rust batch encoder without disk caches."""
+    if not env_flag("HALO_FAST_TEXT_TOKENIZE", True):
+        return False
+    if config.mode != "text" or config.tokenizer_backend != "hf" or datasets.is_caching_enabled():
+        return False
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not callable(getattr(backend, "encode_batch_fast", None)):
+        return False
+    return not (getattr(tokenizer, "split_special_tokens", False) or getattr(backend, "encode_special_tokens", False))
+
+
+def _extract_valid_texts(dataset: Dataset, text_field: str) -> list[str]:
+    """Non-null, non-empty string entries of ``text_field`` in row order, respecting any dataset index mapping."""
+    if text_field not in dataset.column_names or len(dataset) == 0:
+        return []
+    column = (
+        dataset.data.column(text_field)
+        if dataset._indices is None
+        else dataset.with_format("arrow")[text_field]
+    )
+    if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+        valid = pc.and_kleene(pc.is_valid(column), pc.greater(pc.binary_length(column), 0))
+        if pc.all(valid).as_py() is not True:
+            column = pc.filter(column, valid)
+        return column.to_pylist()
+    return [value for value in column.to_pylist() if isinstance(value, str) and value]
+
+
+def _encode_text_chunk(
+    chunk: list[str],
+    *,
+    backend: Any,
+    truncate: bool,
+    cap: int,
+    add_eos: bool,
+    eos_id: int | None,
+    list_type: pa.DataType,
+    include_mask: bool,
+) -> tuple[pa.Array, pa.Array | None]:
+    """Encode one chunk of non-empty strings via Rust ``encode_batch_fast`` into Arrow list arrays."""
+    encodings = backend.encode_batch_fast(chunk, add_special_tokens=False)
+    chunk_ids: list[list[int]] = []
+    for enc in encodings:
+        ids = enc.ids
+        if truncate and len(ids) > cap:
+            del ids[cap:]
+        if add_eos:
+            ids.append(eos_id)
+        if ids:
+            chunk_ids.append(ids)
+    ids_array = pa.array(chunk_ids, type=list_type)
+    if not include_mask:
+        return ids_array, None
+    offsets = ids_array.offsets
+    total_tokens = int(offsets[-1].as_py()) if len(ids_array) else 0
+    mask_array = pa.ListArray.from_arrays(offsets, pa.array(np.ones(total_tokens, dtype=np.int8), type=pa.int8()))
+    return ids_array, mask_array
+
+
+def _tokenize_text_fast(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str,
+) -> Dataset:
+    """In-process multi-threaded Rust batch text tokenization returning an in-memory Dataset."""
+    original_len = len(dataset)
+    eos_id = tokenizer.eos_token_id
+    add_eos = config.append_eos and eos_id is not None
+    truncate = not config.pack_sequences
+    cap = max(0, config.max_length - 1) if add_eos else config.max_length
+    vocab_bound = max(len(tokenizer), (eos_id + 1) if eos_id is not None else 0)
+    id_type = pa.int32() if vocab_bound <= _INT32_MAX else pa.int64()
+    list_type = pa.list_(id_type)
+    include_mask = not config.pack_sequences
+    num_proc = max(1, min(resolve_map_num_proc(config.num_proc), available_cpu_count()))
+    backend = tokenizer.backend_tokenizer
+
+    def run() -> Dataset:
+        if original_len == 0:
+            empty_cols: dict[str, pa.Array] = {"input_ids": pa.array([], type=list_type)}
+            if include_mask:
+                empty_cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
+            return Dataset(pa.table(empty_cols), fingerprint=uuid.uuid4().hex[:16])
+
+        texts = _extract_valid_texts(dataset, config.text_field)
+        saved_padding = backend.padding
+        saved_truncation = backend.truncation
+        backend.no_padding()
+        backend.no_truncation()
+        try:
+            with env_pinned("TOKENIZERS_PARALLELISM", "false"):
+                chunks = [
+                    texts[start : start + _FAST_TEXT_CHUNK_ROWS]
+                    for start in range(0, len(texts), _FAST_TEXT_CHUNK_ROWS)
+                ]
+                encode = functools.partial(
+                    _encode_text_chunk,
+                    backend=backend,
+                    truncate=truncate,
+                    cap=cap,
+                    add_eos=add_eos,
+                    eos_id=eos_id,
+                    list_type=list_type,
+                    include_mask=include_mask,
+                )
+                if not chunks:
+                    results: list[tuple[pa.Array, pa.Array | None]] = []
+                elif num_proc == 1 or len(chunks) == 1:
+                    results = [encode(chunk) for chunk in chunks]
+                else:
+                    workers = min(num_proc, len(chunks))
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        results = list(pool.map(encode, chunks))
+        finally:
+            if saved_padding is not None:
+                backend.enable_padding(**saved_padding)
+            if saved_truncation is not None:
+                backend.enable_truncation(**saved_truncation)
+
+        id_chunks = [ids_arr for ids_arr, _ in results if len(ids_arr)]
+        kept_len = sum(len(chunk) for chunk in id_chunks)
+        if kept_len == 0:
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
+            )
+
+        report_rejected_rows(
+            original_len,
+            kept_len,
+            f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        )
+        columns: dict[str, pa.ChunkedArray] = {"input_ids": pa.chunked_array(id_chunks, type=list_type)}
+        if include_mask:
+            mask_chunks = [mask_arr for ids_arr, mask_arr in results if len(ids_arr) and mask_arr is not None]
+            columns["attention_mask"] = pa.chunked_array(mask_chunks, type=pa.list_(pa.int8()))
+        return Dataset(pa.table(columns), fingerprint=uuid.uuid4().hex[:16])
+
+    return run_load_rank_first(run, f"map operation (tokenizing {split_name})")
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -231,6 +392,8 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    if _can_fast_text_tokenize(tokenizer, config):
+        return _tokenize_text_fast(dataset, tokenizer, config, split_name)
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),

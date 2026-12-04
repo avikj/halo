@@ -1,10 +1,13 @@
 """Dataset loading from S3, the Hub or local disk into the train/test ``DatasetDict`` a trainer reads."""
 
+import contextlib
 import hashlib
 import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -34,6 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_cpu_count
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -56,6 +60,23 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+
+def _load_local_parquet(key: str) -> DatasetDict:
+    """Read a single local Parquet file directly into memory in parallel, skipping HF's cold-cache Arrow rewrite."""
+    threads = available_cpu_count()
+    prev_cpu = pa.cpu_count()
+    prev_io = pa.io_thread_count()
+    pa.set_cpu_count(threads)
+    pa.set_io_thread_count(threads)
+    try:
+        table = pq.read_table(key, use_threads=True)
+    finally:
+        pa.set_cpu_count(prev_cpu)
+        pa.set_io_thread_count(prev_io)
+    stat = os.stat(key)
+    fingerprint = hashlib.md5(f"{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    return DatasetDict({"train": Dataset(table, fingerprint=fingerprint)})
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -90,6 +111,9 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet" and os.path.isfile(key):
+                with contextlib.suppress(pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                    return _load_local_parquet(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
