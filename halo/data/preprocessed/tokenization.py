@@ -254,11 +254,7 @@ def _extract_valid_text_column(dataset: Dataset, text_field: str) -> pa.ChunkedA
     """Non-null, non-empty string entries of ``text_field`` in row order without single-threaded Python boxing."""
     if text_field not in dataset.column_names or len(dataset) == 0:
         return []
-    column = (
-        dataset.data.column(text_field)
-        if dataset._indices is None
-        else dataset.with_format("arrow")[text_field]
-    )
+    column = dataset.data.column(text_field) if dataset._indices is None else dataset.with_format("arrow")[text_field]
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
         valid = pc.and_kleene(pc.is_valid(column), pc.greater(pc.binary_length(column), 0))
         if pc.all(valid).as_py() is not True:
@@ -392,7 +388,9 @@ def _tokenize_text_fast(
                     pass
                 elif _can_fork_text_workers(num_proc, valid_len):
                     workers = min(num_proc, max(1, valid_len // _FAST_TEXT_CHUNK_ROWS))
-                    num_chunks = min(valid_len, max(workers * 4, (valid_len + _FAST_TEXT_CHUNK_ROWS - 1) // _FAST_TEXT_CHUNK_ROWS))
+                    num_chunks = min(
+                        valid_len, max(workers * 4, (valid_len + _FAST_TEXT_CHUNK_ROWS - 1) // _FAST_TEXT_CHUNK_ROWS)
+                    )
                     chunk_rows = (valid_len + num_chunks - 1) // num_chunks
                     _fork_tokenize_state = {
                         "source": source,

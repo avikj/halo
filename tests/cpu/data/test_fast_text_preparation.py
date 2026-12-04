@@ -205,7 +205,9 @@ def test_fork_fast_text_tokenize_and_bfd_pack_match_baseline(tmp_path, monkeypat
     tokenizer = word_level_tokenizer(_WORDS)
     rng = np.random.default_rng(123)
     texts = [
-        "" if i % 199 == 0 else " ".join(_WORDS[int(w)] for w in rng.integers(0, len(_WORDS), size=int(rng.integers(1, 20))))
+        ""
+        if i % 199 == 0
+        else " ".join(_WORDS[int(w)] for w in rng.integers(0, len(_WORDS), size=int(rng.integers(1, 20))))
         for i in range(4_500)
     ]
     dataset = Dataset.from_dict({"text": texts})
