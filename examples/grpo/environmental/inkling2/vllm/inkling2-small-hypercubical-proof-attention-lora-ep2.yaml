@@ -1,0 +1,77 @@
+# Environmental GRPO — Inkling-2-Small on Hypercubical Zero-Postulate Proof Synthesis (`ft-inkling`), LoRA r16 on text attention, EP=2.
+# Generate dataset first: python scripts/environments/generate_fiber_and_cubical_datasets.py --output-dir data/observation_fiber
+# Launch: CUDA_VISIBLE_DEVICES=0,1 halo launch grpo/environmental <this config> --nproc 2 \
+#   --model_name_or_path=<release dir> --rollout_adapter_dir=<adapter dir>
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Small
+pad_token: "<|endoftext|>"
+
+# --- Parallelism (2 train GPUs: EP=2, frozen quantized experts) ---
+expert_parallel_size: 2
+frozen_quantized_experts: true
+moe_balancing: none
+
+# --- LoRA (r=16, alpha 32 on text tower attention) ---
+use_peft: true
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Environment ---
+environment_type: hypercubical_proof
+max_turns: 8
+environment_kwargs:
+  check_timeout_seconds: 15
+  require_kernel_binary: false
+  no_tool_use_penalty: 0.15
+  turn_overflow_penalty: 0.25
+  tool_error_penalty: 0.05
+
+# --- Rollout server (vLLM adapter sync) ---
+rollout_adapter_sync: true
+rollout_adapter_dir: /mnt/adapters
+rollout_connection_timeout: 600.0
+request_timeout: 300.0
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 4096
+rollout_reasoning_end_token: "<|end_message|>"
+enable_prefetch: false
+
+# --- Dataset ---
+dataset:
+- data/observation_fiber/hypercubical_proof_rl.jsonl
+test_size: 0.1
+max_prompt_length: null
+
+# --- GRPO ---
+num_generations: 4
+beta: 0.0
+loss_type: dapo
+scale_rewards: batch
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+use_chunked_grpo_logprobs: true
+packed_microbatch_tokens: 8192
+max_train_row_tokens: 4096
+loss_forward_importance_weights: true
+num_train_epochs: 1.0
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-inkling2-small-hypercubical-proof-attention-lora-ep2
+save_steps: 50
+save_total_limit: 3
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
