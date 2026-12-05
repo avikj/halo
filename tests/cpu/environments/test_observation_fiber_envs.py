@@ -1,7 +1,6 @@
 """CPU tests for OvercookedFiberEnvironment and HypercubicalProofEnvironment."""
 
 import json
-import os
 
 import pytest
 
@@ -9,6 +8,7 @@ from halo.environments.registry import build_environment, get_registered_environ
 from halo.environments.tasks.observation_fiber import (
     HypercubicalProofEnvironment,
     OvercookedFiberEnvironment,
+    _resolve_cubical_binary,
 )
 
 
@@ -232,7 +232,7 @@ def test_overcooked_fiber_concurrent_counter_bridge_solve_and_collision_penalty(
 
 
 def test_hypercubical_proof_rejects_postulate_and_verifies_real_cubical_theorem():
-    has_kernel = os.path.isfile("/home/antigravity/avikj/hyperactivity/build/cubical")
+    has_kernel = _resolve_cubical_binary(None) is not None
     env = HypercubicalProofEnvironment(
         max_turns=6,
         check_timeout_seconds=60,
@@ -242,7 +242,7 @@ def test_hypercubical_proof_rejects_postulate_and_verifies_real_cubical_theorem(
         answer_spec = {
             "required_symbols": ["sym-path"],
             "required_types": {"sym-path": "{A : Type} → {x y : A} → x ≡ y → y ≡ x"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         }
         eids, _ = env.reset(
             prompts=["Prove path symmetry without postulates", "Attempt postulate cheat"],

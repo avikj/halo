@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from typing import Any
@@ -716,10 +717,13 @@ class OvercookedFiberEnvironment(NativeToolUseEnvironment):
 
 
 def _resolve_cubical_binary(explicit_path: str | None) -> str | None:
+    home = os.path.expanduser("~")
     candidates = [
         explicit_path,
         os.environ.get("HYPERACTIVITY_CUBICAL_BIN"),
-        "/home/antigravity/avikj/hyperactivity/build/cubical",
+        shutil.which("cubical"),
+        os.path.join(home, "hyperactivity", "build", "cubical"),
+        os.path.join(home, "avikj", "hyperactivity", "build", "cubical"),
     ]
     for path in candidates:
         if path and os.path.isfile(path) and os.access(path, os.X_OK):
@@ -784,17 +788,20 @@ def _verify_cubical_module(
     with tempfile.NamedTemporaryFile(mode="w", suffix=".hypercubical", encoding="utf-8", delete=False) as tmp:
         tmp.write(full_source)
         tmp_path = tmp.name
+    virt_rel = f"experiments/halo_eval/{os.path.basename(tmp_path)}"
+    run_env = {**os.environ, "CUBICAL_WORKERS": "1"}
     try:
         proc = subprocess.run(
             [
                 cubical_bin,
                 "--read",
                 "--with",
-                "experiments/halo_eval/candidate.hypercubical",
+                virt_rel,
                 tmp_path,
-                "experiments/halo_eval/candidate.hypercubical",
+                virt_rel,
             ],
             cwd=repo_root,
+            env=run_env,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -945,7 +952,7 @@ class HypercubicalProofEnvironment(NativeToolUseEnvironment):
                 "HypercubicalProofEnvironment answer spec must list at least one symbol in required_symbols"
             )
         req_types = {str(k): str(v) for k, v in (spec.get("required_types") or {}).items()}
-        prelude = str(spec.get("prelude") or 'import "../../lib/library.hypercubical"')
+        prelude = str(spec.get("prelude") or 'import "../../lib/core.hypercubical"')
 
         traj.info["_required_symbols"] = symbols
         traj.info["_required_types"] = req_types

@@ -19,7 +19,7 @@ CUBICAL_CURRICULUM: list[dict] = [
         "answer": {
             "required_symbols": ["refl-path"],
             "required_types": {"refl-path": "{A : Type} → (x : A) → x ≡ x"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -33,7 +33,7 @@ CUBICAL_CURRICULUM: list[dict] = [
         "answer": {
             "required_symbols": ["sym-path"],
             "required_types": {"sym-path": "{A : Type} → {x y : A} → x ≡ y → y ≡ x"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -47,7 +47,7 @@ CUBICAL_CURRICULUM: list[dict] = [
         "answer": {
             "required_symbols": ["ap-path"],
             "required_types": {"ap-path": "{A B : Type} → (f : A → B) → {x y : A} → x ≡ y → f x ≡ f y"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -61,7 +61,7 @@ CUBICAL_CURRICULUM: list[dict] = [
         "answer": {
             "required_symbols": ["fun-ext"],
             "required_types": {"fun-ext": "{A B : Type} → {f g : A → B} → ((x : A) → f x ≡ g x) → f ≡ g"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -75,7 +75,7 @@ CUBICAL_CURRICULUM: list[dict] = [
         "answer": {
             "required_symbols": ["fun-hap"],
             "required_types": {"fun-hap": "{A B : Type} → {f g : A → B} → f ≡ g → (x : A) → f x ≡ g x"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -89,7 +89,7 @@ CUBICAL_CURRICULUM: list[dict] = [
         "answer": {
             "required_symbols": ["sym-invol"],
             "required_types": {"sym-invol": "{A : Type} → {x y : A} → (p : x ≡ y) → (λ i → p (~ (~ i))) ≡ p"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -97,15 +97,17 @@ CUBICAL_CURRICULUM: list[dict] = [
         "difficulty": "medium",
         "prompt": (
             "Construct a path in a non-dependent product `A × B` from component paths without postulates:\n"
-            "`pair-eq : {A B : Type} → {a0 a1 : A} → {b0 b1 : B} → a0 ≡ a1 → b0 ≡ b1 → (a0 , b0) ≡ (a1 , b1)`\n"
+            "`pair-eq : {A B : Type} → {a0 a1 : A} → {b0 b1 : B} → a0 ≡ a1 → b0 ≡ b1 → Path (A × B) (a0 , b0) (a1 , b1)`\n"
             "Verify with `cubical_check` and submit with `cubical_submit`."
         ),
         "answer": {
             "required_symbols": ["pair-eq"],
             "required_types": {
-                "pair-eq": "{A B : Type} → {a0 a1 : A} → {b0 b1 : B} → a0 ≡ a1 → b0 ≡ b1 → (a0 , b0) ≡ (a1 , b1)"
+                "pair-eq": (
+                    "{A B : Type} → {a0 a1 : A} → {b0 b1 : B} → a0 ≡ a1 → b0 ≡ b1 → Path (A × B) (a0 , b0) (a1 , b1)"
+                )
             },
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -126,7 +128,7 @@ CUBICAL_CURRICULUM: list[dict] = [
                     "(y : Y) → ((s : S) → o s ≡ y → P s) → (s : S) → o s ≡ y → Q s"
                 )
             },
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -134,10 +136,10 @@ CUBICAL_CURRICULUM: list[dict] = [
         "difficulty": "hard",
         "prompt": (
             "Prove standpoint-fiber refinement soundness: given two observation maps `o1 : S → Y1` and `o2 : S → Y2`, "
-            "a joint-observation warrant `(s : S) → (o1 s , o2 s) ≡ (y1 , y2) → P s` yields `P s` from component "
-            "observation witnesses `o1 s ≡ y1` and `o2 s ≡ y2`:\n"
+            "a joint-observation warrant `(s : S) → Path (Y1 × Y2) (o1 s , o2 s) (y1 , y2) → P s` yields `P s` from "
+            "component observation witnesses `o1 s ≡ y1` and `o2 s ≡ y2`:\n"
             "`fiber-refine : {S Y1 Y2 : Type} → (o1 : S → Y1) → (o2 : S → Y2) → {P : S → Type} → "
-            "{y1 : Y1} → {y2 : Y2} → ((s : S) → (o1 s , o2 s) ≡ (y1 , y2) → P s) → "
+            "{y1 : Y1} → {y2 : Y2} → ((s : S) → Path (Y1 × Y2) (o1 s , o2 s) (y1 , y2) → P s) → "
             "(s : S) → o1 s ≡ y1 → o2 s ≡ y2 → P s`\n"
             "Verify with `cubical_check` and submit with `cubical_submit`."
         ),
@@ -146,11 +148,11 @@ CUBICAL_CURRICULUM: list[dict] = [
             "required_types": {
                 "fiber-refine": (
                     "{S Y1 Y2 : Type} → (o1 : S → Y1) → (o2 : S → Y2) → {P : S → Type} → "
-                    "{y1 : Y1} → {y2 : Y2} → ((s : S) → (o1 s , o2 s) ≡ (y1 , y2) → P s) → "
+                    "{y1 : Y1} → {y2 : Y2} → ((s : S) → Path (Y1 × Y2) (o1 s , o2 s) (y1 , y2) → P s) → "
                     "(s : S) → o1 s ≡ y1 → o2 s ≡ y2 → P s"
                 )
             },
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
     {
@@ -164,7 +166,7 @@ CUBICAL_CURRICULUM: list[dict] = [
         "answer": {
             "required_symbols": ["not-invol"],
             "required_types": {"not-invol": "(b : Bool) → not (not b) ≡ b"},
-            "prelude": 'import "../../lib/library.hypercubical"',
+            "prelude": 'import "../../lib/core.hypercubical"',
         },
     },
 ]
